@@ -13,9 +13,13 @@ import keiyoushi.network.fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.utils.asJsoup
 import keiyoushi.utils.decodeHex
-import keiyoushi.utils.extractNextJs
+import keiyoushi.utils.firstInstanceOrNull
+import keiyoushi.utils.get
+import keiyoushi.utils.intOrNull
 import keiyoushi.utils.parseAs
+import keiyoushi.utils.stringOrNull
 import keiyoushi.utils.toJsonRequestBody
 import keiyoushi.utils.xor
 import kotlinx.coroutines.Dispatchers
@@ -31,9 +35,7 @@ import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
-import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
-import org.jsoup.nodes.Element
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.util.concurrent.ConcurrentHashMap
@@ -42,6 +44,7 @@ import java.util.concurrent.ConcurrentHashMap
 abstract class ManhwaShot : KeiSource() {
 
     private val chapterSessions = ConcurrentHashMap<String, ChapterPgSession>()
+    private val resolvedSlugs = ConcurrentHashMap<String, String>()
 
     @Volatile
     private var sendCookiesOnPgImages = false
@@ -66,72 +69,128 @@ abstract class ManhwaShot : KeiSource() {
             logCookiesForDebug("HTTP ${it.code} en ${it.request.url}")
             throw IOException(LOGIN_REQUIRED_MESSAGE)
         }
-        if (!it.isSuccessful) throw IOException("HTTP ${it.code} al cargar ${it.request.url}")
-        Jsoup.parse(it.body.string(), it.request.url.toString())
+        if (!it.isSuccessful) {
+            throw IOException("HTTP ${it.code} al cargar ${it.request.url}")
+        }
+        it.asJsoup()
     }
 
-    override suspend fun getPopularManga(page: Int): MangasPage = fetchSeries(page)
+    private suspend fun fetchDocument(
+        url: HttpUrl,
+        cacheControl: CacheControl? = null,
+    ): Document {
+        val response = if (cacheControl != null) {
+            client.get(url, Fetch.DOCUMENT, cacheControl, ensureSuccess = false)
+        } else {
+            client.get(url, Fetch.DOCUMENT, ensureSuccess = false)
+        }
+        return response.toDocument()
+    }
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = fetchSeries(page)
+    private inline fun <reified T> extractInitialData(
+        document: Document,
+        url: HttpUrl,
+    ): T {
+        val script = document.selectFirst("script#initial-data")
+            ?: throw IOException(buildUnexpectedResponseMessage(document, url, "falta #initial-data"))
+        val raw = script.data().trim()
+        if (raw.isEmpty()) {
+            throw IOException(buildUnexpectedResponseMessage(document, url, "#initial-data vacío"))
+        }
+        return try {
+            raw.parseAs<T>()
+        } catch (e: Exception) {
+            val preview = raw.replace(WHITESPACE_REGEX, " ").take(200)
+            throw IOException(
+                "Error al parsear #initial-data en $url (${e.message ?: e::class.simpleName}): $preview",
+                e,
+            )
+        }
+    }
+
+    private fun buildUnexpectedResponseMessage(document: Document, url: HttpUrl, reason: String): String {
+        val html = document.html()
+        val title = document.title().trim()
+        val bodyText = (document.selectFirst("main") ?: document.body()).text().trim()
+        val preview = bodyText.ifEmpty {
+            html.replace(WHITESPACE_REGEX, " ").take(220)
+        }.take(220)
+        return "Respuesta inesperada (${html.length} bytes, $reason, título='$title') en $url: $preview"
+    }
+
+    private fun ensureNotErrorPage(page: String, error: JsonElement?, url: HttpUrl) {
+        if (page != "error") return
+        val errorObj = error as? JsonObject
+        val code = errorObj?.get("code")?.intOrNull
+        val message = errorObj?.get("message")?.stringOrNull
+        val detail = listOfNotNull(code?.let { "HTTP $it" }, message).joinToString(" - ").ifEmpty { "página de error" }
+        throw IOException("Error del sitio en $url: $detail")
+    }
+
+    override suspend fun getPopularManga(page: Int): MangasPage {
+        val url = "$baseUrl/ranking/".toHttpUrl()
+        val document = fetchDocument(url)
+        val data = extractInitialData<RankingPageDto>(document, url)
+        ensureNotErrorPage(data.page, data.error, url)
+
+        val items = data.all.ifEmpty { data.month }.ifEmpty { data.week }
+        return MangasPage(items.map { it.toSManga(baseUrl) }, hasNextPage = false)
+    }
+
+    override suspend fun getLatestUpdates(page: Int): MangasPage {
+        val path = if (page <= 1) "/ultimas-actualizaciones/" else "/ultimas-actualizaciones/page/$page/"
+        val url = (baseUrl + path).toHttpUrl()
+        val document = fetchDocument(url)
+        val data = extractInitialData<PaginatedListPageDto>(document, url)
+        ensureNotErrorPage(data.page, data.error, url)
+
+        return MangasPage(data.items.map { it.toSManga(baseUrl) }, hasNextPage = data.n < data.pages)
+    }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
-        var section = ""
-        var genre = ""
-        filters.forEach { filter ->
-            when (filter) {
-                is SectionFilter -> section = filter.toUriPart()
-                is GenreFilter -> genre = filter.toUriPart()
-                else -> {}
-            }
-        }
-        return fetchSeries(page, query.trim().ifEmpty { null }, section, genre)
-    }
+        val section = filters.firstInstanceOrNull<SectionFilter>()?.toUriPart().orEmpty()
+        val genre = filters.firstInstanceOrNull<GenreFilter>()?.toUriPart().orEmpty()
+        val status = filters.firstInstanceOrNull<StatusFilter>()?.toUriPart().orEmpty()
+        val type = filters.firstInstanceOrNull<TypeFilter>()?.toUriPart().orEmpty()
+        val sort = filters.firstInstanceOrNull<SortFilter>()?.toUriPart().orEmpty()
+        val trimmedQuery = query.trim().ifEmpty { null }
 
-    private suspend fun fetchSeries(
-        page: Int,
-        query: String? = null,
-        section: String = "",
-        genre: String = "",
-    ): MangasPage {
         val base = if (section.isEmpty()) "/explorar" else "/explorar/$section"
         val path = if (page <= 1) "$base/" else "$base/page/$page/"
         val url = (baseUrl + path).toHttpUrl().newBuilder().apply {
-            if (query != null) addQueryParameter("q", query)
+            if (trimmedQuery != null) addQueryParameter("q", trimmedQuery)
             if (genre.isNotEmpty()) addQueryParameter("genero", genre)
+            if (status.isNotEmpty()) addQueryParameter("estado", status)
+            if (type.isNotEmpty()) addQueryParameter("type", type)
+            if (sort.isNotEmpty()) addQueryParameter("sort", sort)
         }.build()
 
-        var document = client.get(url, Fetch.DOCUMENT).toDocument()
-        if (document.selectFirst("div.series-grid") == null) {
-            // Posible respuesta en caché sin series: se reintenta una vez con un parámetro extra
+        var document = fetchDocument(url)
+        if (document.selectFirst("script#initial-data") == null) {
             val retryUrl = url.newBuilder().addQueryParameter("_", System.currentTimeMillis().toString()).build()
-            document = client.get(retryUrl, Fetch.DOCUMENT).toDocument()
+            document = fetchDocument(retryUrl)
         }
-        if (document.selectFirst("div.series-grid") == null) {
-            // La web devolvió otra cosa (bloqueo, error, página distinta): mostrarlo en vez de "sin resultados"
-            val main = document.selectFirst("main") ?: document.body()
-            throw Exception("Respuesta inesperada (${document.html().length} bytes): ${main.text().take(200)}")
-        }
-        val mangas = document.select("div.series-grid > div.s-card").map { it.toSManga() }
-        val hasNextPage = document.select("a.pager-btn").any { it.text().contains("Siguiente", true) }
 
-        return MangasPage(mangas, hasNextPage)
+        val data = extractInitialData<PaginatedListPageDto>(document, url)
+        ensureNotErrorPage(data.page, data.error, url)
+
+        return MangasPage(data.items.map { it.toSManga(baseUrl) }, hasNextPage = data.n < data.pages)
     }
 
-    private fun Element.toSManga() = SManga.create().apply {
-        val link = selectFirst("a.s-card-title")!!
-        url = link.absUrl("href").removePrefix(baseUrl)
-        title = link.text()
-        thumbnail_url = selectFirst(".s-card-img img")?.absUrl("src")
+    override fun getMangaUrl(manga: SManga): String {
+        val resolvedSlug = resolvedSlugs[manga.url]
+        return if (resolvedSlug != null) "$baseUrl/manga/$resolvedSlug/" else baseUrl + manga.url
     }
-
-    override fun getMangaUrl(manga: SManga): String = baseUrl + manga.url
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         if (url.host != baseUrl.toHttpUrl().host) return null
-        val slug = url.pathSegments.lastOrNull { it.isNotEmpty() } ?: return null
-        val path = "/manga/$slug/"
-        val document = client.get(baseUrl + path, Fetch.DOCUMENT).toDocument()
-        return parseDetails(document).apply { this.url = path }
+        val slug = extractMangaSlug(url) ?: return null
+        val seriesUrl = "$baseUrl/manga/$slug/".toHttpUrl()
+        val document = fetchDocument(seriesUrl)
+        val data = extractInitialData<SeriesPageDto>(document, seriesUrl)
+        ensureNotErrorPage(data.page, data.error, seriesUrl)
+        val detail = data.m ?: throw IOException("No se encontraron detalles de la serie en $seriesUrl")
+        return detail.toSManga(baseUrl, detail.slug.ifEmpty { slug })
     }
 
     override suspend fun fetchMangaUpdate(
@@ -140,79 +199,127 @@ abstract class ManhwaShot : KeiSource() {
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val document = client.get(baseUrl + manga.url, Fetch.DOCUMENT).toDocument()
+        val cachedSlug = resolvedSlugs[manga.url]
+        val initialPath = if (cachedSlug != null) "/manga/$cachedSlug/" else manga.url
+        val initialUrl = resolveAgainstBase(initialPath)
+
+        val response = client.get(initialUrl, Fetch.DOCUMENT, ensureSuccess = false)
+        val (effectiveUrl, document) = if (response.code == 404) {
+            response.close()
+            val recoveredSlug = resolveMovedMangaSlug(manga)
+                ?: throw IOException("Serie no encontrada (HTTP 404): ${manga.url}")
+            rememberResolvedSlug(manga.url, recoveredSlug)
+            val recoveredUrl = "$baseUrl/manga/$recoveredSlug/".toHttpUrl()
+            recoveredUrl to fetchDocument(recoveredUrl)
+        } else {
+            initialUrl to response.toDocument()
+        }
+
+        val data = extractInitialData<SeriesPageDto>(document, effectiveUrl)
+        ensureNotErrorPage(data.page, data.error, effectiveUrl)
+        val detail = data.m ?: throw IOException("No se encontraron detalles de la serie en $effectiveUrl")
+        val effectiveSlug = detail.slug.ifEmpty {
+            extractMangaSlug(effectiveUrl)
+                ?: throw IOException("No se pudo determinar el slug de la serie en $effectiveUrl")
+        }
+
         return SMangaUpdate(
-            parseDetails(document).apply { url = manga.url },
-            parseChapters(document),
+            detail.toSManga(baseUrl, effectiveSlug),
+            parseChapters(data, effectiveSlug),
         )
     }
 
-    private fun parseDetails(document: Document) = SManga.create().apply {
-        title = document.selectFirst("h1.series-title")!!.text()
-        thumbnail_url = document.selectFirst(".series-cover img")?.absUrl("src")
-        description = document.selectFirst("div.series-desc:not([style])")?.text()
-        genre = document.select(".series-genres a.genre-tag").joinToString { it.text() }
-        status = when (document.selectFirst(".series-badges .badge-pill")?.text()?.lowercase()) {
-            "en emisión" -> SManga.ONGOING
-            "finalizado", "completado" -> SManga.COMPLETED
-            else -> SManga.UNKNOWN
+    private suspend fun resolveMovedMangaSlug(manga: SManga): String? {
+        val queries = buildList {
+            manga.title.trim().takeIf { it.isNotEmpty() }?.let(::add)
+            val slugWords = extractMangaSlug(resolveAgainstBase(manga.url))
+                ?.replace('-', ' ')
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            if (slugWords != null && none { it.equals(slugWords, ignoreCase = true) }) {
+                add(slugWords)
+            }
         }
-        initialized = true
+
+        for (query in queries) {
+            val searchUrl = "$baseUrl/api/search/".toHttpUrl().newBuilder()
+                .addQueryParameter("q", query)
+                .build()
+            val results = runCatching {
+                client.get(searchUrl, Fetch.XHR, ensureSuccess = false).use { resp ->
+                    if (!resp.isSuccessful) emptyList() else resp.parseAs<SearchApiResponseDto>().results
+                }
+            }.getOrDefault(emptyList())
+
+            if (results.size == 1) {
+                return results.first().slug
+            }
+
+            val exactMatches = results.filter { it.title.equals(query, ignoreCase = true) }
+            if (exactMatches.size == 1) {
+                return exactMatches.first().slug
+            }
+
+            val containsMatches = results.filter { it.title.contains(query, ignoreCase = true) }
+            if (containsMatches.size == 1) {
+                return containsMatches.first().slug
+            }
+        }
+        return null
     }
 
-    private fun parseChapters(document: Document): List<SChapter> {
-        val nextJsPayload = document.select("script")
-            .map { it.data() }
-            .filter { it.contains("__next_f.push") }
-            .joinToString("") {
-                it.substringAfter("push([1,\"", "").substringBeforeLast("\"])", "")
-            }
-
-        val block = nextJsPayload.substringAfter("\\\"dates\\\":{", "").substringBefore("}")
-
-        val dates = DATE_REGEX.findAll(block).associate {
-            it.groupValues[1].toFloat() to it.groupValues[2].toLong() * 1000
+    private fun rememberResolvedSlug(oldUrl: String, newSlug: String) {
+        if (resolvedSlugs.size >= MAX_CACHED_SLUGS && !resolvedSlugs.containsKey(oldUrl)) {
+            resolvedSlugs.keys.firstOrNull()?.let(resolvedSlugs::remove)
         }
+        resolvedSlugs[oldUrl] = newSlug
+    }
 
-        return document.select("div.chapters-grid > a.ch-row").map { el ->
-            SChapter.create().apply {
-                setUrlWithoutDomain(el.absUrl("href"))
-                name = el.selectFirst(".ch-num")!!.text()
-                chapter_number = CHAPTER_REGEX.find(url)?.groupValues?.get(1)?.toFloatOrNull() ?: -1f
-                date_upload = dates[chapter_number] ?: 0L
-            }
+    private fun extractMangaSlug(url: HttpUrl): String? {
+        val segments = url.pathSegments.filter { it.isNotEmpty() }
+        val mangaIdx = segments.indexOf("manga")
+        if (mangaIdx >= 0) {
+            return segments.getOrNull(mangaIdx + 1)
+        }
+        return segments.lastOrNull()
+    }
+
+    private fun parseChapters(data: SeriesPageDto, slug: String): List<SChapter> = data.chapters.mapNotNull { primitive ->
+        val rawNum = primitive.content.trim()
+        if (rawNum.isEmpty()) return@mapNotNull null
+        val displayNum = rawNum.removeSuffix(".0")
+        val trailingSlash = if ('.' in displayNum) "" else "/"
+        val epochSeconds = data.chDates[displayNum] ?: data.chDates[rawNum]
+
+        SChapter.create().apply {
+            url = "/manga/$slug/capitulo-$displayNum$trailingSlash"
+            name = "Capítulo $displayNum"
+            chapter_number = displayNum.toFloatOrNull() ?: -1f
+            date_upload = epochSeconds?.times(1000L) ?: 0L
         }
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val chapterUrl = baseUrl + chapter.url
-        val document = client.get(chapterUrl, Fetch.DOCUMENT, NO_STORE).toDocument()
-
-        val reader = document.extractNextJs<ChapterReaderDto> {
-            it is JsonObject && "postId" in it && "pgCount" in it && "locked" in it
-        } ?: extractReaderPropsFallback(document)
+        val chapterHttpUrl = chapterUrl.toHttpUrl()
+        val document = fetchDocument(chapterHttpUrl, NO_STORE)
+        val reader = extractInitialData<ChapterPageDto>(document, chapterHttpUrl)
+        ensureNotErrorPage(reader.page, reader.error, chapterHttpUrl)
 
         // Capítulos públicos sin login: conservan las URLs directas del CDN (/WP-manga/data/)
-        val publicImages = reader?.images?.filter { it.isNotBlank() }.orEmpty().ifEmpty {
-            document.select("img[src*=\"/WP-manga/data/\"]")
-                .map { it.absUrl("src") }
-                .ifEmpty {
-                    IMAGE_REGEX.findAll(document.html()).map { it.value }.toList()
-                }
-        }.distinct()
-
+        val publicImages = reader.images.filter { it.isNotBlank() }.distinct()
         if (publicImages.isNotEmpty()) {
             return publicImages.mapIndexed { i, imgUrl -> Page(i, url = chapterUrl, imageUrl = imgUrl) }
         }
 
         logCookiesForDebug("getPageList($chapterUrl)")
 
-        if (reader?.locked == true || document.selectFirst(".bloqueado") != null) {
+        if (!reader.allowed || reader.lockNotice != null) {
             throw IOException(LOGIN_REQUIRED_MESSAGE)
         }
 
-        val postId = reader?.postId ?: 0
-        val chapterNum = reader?.num ?: parseChapterPrimitive(chapter.url)
+        val postId = reader.postId
+        val chapterNum = reader.num ?: parseChapterPrimitive(chapter.url)
         if (postId <= 0 || chapterNum == null) {
             throw IOException(LOGIN_REQUIRED_MESSAGE)
         }
@@ -221,16 +328,16 @@ abstract class ManhwaShot : KeiSource() {
             postId = postId,
             chapter = chapterNum,
             chapterUrl = chapterUrl,
-            windowN = reader?.windowN ?: 0,
+            windowN = reader.windowN,
         )
 
-        // Si el SSR ya incluyó URLs firmadas vigentes las aprovechamos; si no, pedimos /api/pg/urls/
+        // Si #initial-data ya incluyó URLs firmadas vigentes las aprovechamos; si no, pedimos /api/pg/urls/
         withContext(Dispatchers.IO) {
             synchronized(session.lock) {
-                val ssrUrls = reader?.pgUrls?.filter { it.isNotBlank() }.orEmpty()
+                val ssrUrls = reader.pgUrls.filter { it.isNotBlank() }
                 if (ssrUrls.isNotEmpty() && ssrUrls.firstOrNull()?.let(::isSignedUrlFresh) == true) {
                     session.urls = ssrUrls
-                    session.keyHex = reader?.pgKey?.takeIf { it.length >= 32 }.orEmpty()
+                    session.keyHex = reader.pgKey.takeIf { it.length >= 32 }.orEmpty()
                     session.updatedAtMs = System.currentTimeMillis()
                 } else {
                     refreshSignedUrlsLocked(session)
@@ -238,7 +345,7 @@ abstract class ManhwaShot : KeiSource() {
             }
         }
 
-        val totalPages = session.urls.size.takeIf { it > 0 } ?: (reader?.pgCount ?: 0)
+        val totalPages = session.urls.size.takeIf { it > 0 } ?: reader.pgCount
         if (totalPages <= 0) {
             throw IOException(LOGIN_REQUIRED_MESSAGE)
         }
@@ -278,7 +385,8 @@ abstract class ManhwaShot : KeiSource() {
     }
 
     override fun getImageRequest(page: Page): Request {
-        val imageUrl = page.imageUrl!!
+        val imageUrl = page.imageUrl
+            ?: throw IOException("URL de imagen ausente para la página ${page.index + 1}")
         val httpUrl = imageUrl.toHttpUrlOrNull()
         if (httpUrl != null && isProtectedImageUrl(httpUrl)) {
             val session = findSessionForImageUrl(httpUrl)
@@ -564,7 +672,7 @@ abstract class ManhwaShot : KeiSource() {
             } else {
                 ChapterPgSession(postId, chapter, chapterUrl, windowN)
             }
-        }!!
+        } ?: ChapterPgSession(postId, chapter, chapterUrl, windowN)
 
         if (chapterSessions.size > MAX_CACHED_SESSIONS) {
             chapterSessions.entries
@@ -613,22 +721,6 @@ abstract class ManhwaShot : KeiSource() {
             ?.takeIf { it.isNotEmpty() }
     }
 
-    private fun extractReaderPropsFallback(document: Document): ChapterReaderDto? {
-        val raw = document.select("script:not([src])").joinToString("\n") { it.data() }
-        val postId = POST_ID_REGEX.find(raw)?.groupValues?.get(1)?.toIntOrNull() ?: return null
-        val pgCount = PG_COUNT_REGEX.find(raw)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        val windowN = WINDOW_N_REGEX.find(raw)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        val locked = LOCKED_REGEX.find(raw)?.groupValues?.get(1)?.toBooleanStrictOrNull() ?: false
-        val num = NUM_REGEX.find(raw)?.groupValues?.get(1)?.let(::toNumericPrimitive)
-        return ChapterReaderDto(
-            num = num,
-            locked = locked,
-            postId = postId,
-            windowN = windowN,
-            pgCount = pgCount,
-        )
-    }
-
     private fun parseChapterPrimitive(url: String): JsonPrimitive? = CHAPTER_REGEX.find(url)?.groupValues?.get(1)?.let(::toNumericPrimitive)
 
     private fun toNumericPrimitive(raw: String): JsonPrimitive = raw.toLongOrNull()?.let(::JsonPrimitive)
@@ -649,6 +741,9 @@ abstract class ManhwaShot : KeiSource() {
 
     override fun getFilterList(data: JsonElement?): FilterList = FilterList(
         SectionFilter(),
+        StatusFilter(),
+        TypeFilter(),
+        SortFilter(),
         GenreFilter(),
     )
 
@@ -684,16 +779,11 @@ abstract class ManhwaShot : KeiSource() {
         private const val EXPIRY_MARGIN_MS = 30_000L
         private const val FORCE_RENEW_COOLDOWN_MS = 3_000L
         private const val MAX_CACHED_SESSIONS = 40
+        private const val MAX_CACHED_SLUGS = 40
 
         private val NO_STORE: CacheControl = CacheControl.Builder().noStore().build()
 
         private val CHAPTER_REGEX = Regex("""capitulo-(\d+(?:\.\d+)?)""")
-        private val DATE_REGEX = Regex("""\\"(\d+(?:\.\d+)?)\\":(\d{9,10})""")
-        private val IMAGE_REGEX = Regex("""https://img\.manhwashot\.lat/img/WP-manga/data/[^"\\\s]+\.(?:webp|jpg|jpeg|png)""")
-        private val POST_ID_REGEX = Regex("""\\"postId\\":(\d+)""")
-        private val PG_COUNT_REGEX = Regex("""\\"pgCount\\":(\d+)""")
-        private val WINDOW_N_REGEX = Regex("""\\"windowN\\":(\d+)""")
-        private val LOCKED_REGEX = Regex("""\\"locked\\":(true|false)""")
-        private val NUM_REGEX = Regex("""\\"num\\":(\d+(?:\.\d+)?),\\"prev\\":""")
+        private val WHITESPACE_REGEX = Regex("""\s+""")
     }
 }
