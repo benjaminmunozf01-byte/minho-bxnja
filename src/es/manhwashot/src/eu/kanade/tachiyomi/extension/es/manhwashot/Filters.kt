@@ -6,6 +6,17 @@ open class UriPartFilter(displayName: String, private val vals: Array<Pair<Strin
     fun toUriPart() = vals[state].second
 }
 
+class RankingFilter :
+    UriPartFilter(
+        "Ranking",
+        arrayOf(
+            "Desactivado" to "",
+            "Semana" to "week",
+            "Mes" to "month",
+            "Siempre" to "all",
+        ),
+    )
+
 // Secciones de la web: /explorar/adult/, /explorar/bl/, /explorar/shoujo/, /explorar/manga/, /explorar/novela/
 class SectionFilter :
     UriPartFilter(

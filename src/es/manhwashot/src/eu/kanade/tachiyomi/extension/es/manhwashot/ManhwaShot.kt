@@ -127,13 +127,36 @@ abstract class ManhwaShot : KeiSource() {
         throw IOException("Error del sitio en $url: $detail")
     }
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
-        val url = "$baseUrl/ranking/".toHttpUrl()
-        val document = fetchDocument(url)
-        val data = extractInitialData<RankingPageDto>(document, url)
-        ensureNotErrorPage(data.page, data.error, url)
+    override suspend fun getPopularManga(page: Int): MangasPage = fetchRanking(period = "all")
 
-        val items = data.all.ifEmpty { data.month }.ifEmpty { data.week }
+    private suspend fun fetchRanking(period: String, section: String = ""): MangasPage {
+        val data = if (section in RANKING_SECTIONS) {
+            val url = "$baseUrl/api/ranking/".toHttpUrl().newBuilder()
+                .addQueryParameter("cat", section)
+                .build()
+            client.get(url, Fetch.XHR, ensureSuccess = false).use { response ->
+                if (response.code == 401 || response.code == 403) {
+                    logCookiesForDebug("HTTP ${response.code} en $url")
+                    throw IOException(LOGIN_REQUIRED_MESSAGE)
+                }
+                if (!response.isSuccessful) {
+                    throw IOException("HTTP ${response.code} al cargar $url")
+                }
+                response.parseAs<RankingPageDto>()
+            }
+        } else {
+            val url = "$baseUrl/ranking/".toHttpUrl()
+            val document = fetchDocument(url)
+            extractInitialData<RankingPageDto>(document, url).also {
+                ensureNotErrorPage(it.page, it.error, url)
+            }
+        }
+
+        val items = when (period) {
+            "week" -> data.week
+            "month" -> data.month
+            else -> data.all.ifEmpty { data.month }.ifEmpty { data.week }
+        }
         return MangasPage(items.map { it.toSManga(baseUrl) }, hasNextPage = false)
     }
 
@@ -148,12 +171,17 @@ abstract class ManhwaShot : KeiSource() {
     }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        val ranking = filters.firstInstanceOrNull<RankingFilter>()?.toUriPart().orEmpty()
         val section = filters.firstInstanceOrNull<SectionFilter>()?.toUriPart().orEmpty()
         val genre = filters.firstInstanceOrNull<GenreFilter>()?.toUriPart().orEmpty()
         val status = filters.firstInstanceOrNull<StatusFilter>()?.toUriPart().orEmpty()
         val type = filters.firstInstanceOrNull<TypeFilter>()?.toUriPart().orEmpty()
         val sort = filters.firstInstanceOrNull<SortFilter>()?.toUriPart().orEmpty()
         val trimmedQuery = query.trim().ifEmpty { null }
+
+        if (ranking.isNotEmpty() && trimmedQuery == null) {
+            return fetchRanking(period = ranking, section = section)
+        }
 
         val base = if (section.isEmpty()) "/explorar" else "/explorar/$section"
         val path = if (page <= 1) "$base/" else "$base/page/$page/"
@@ -740,6 +768,7 @@ abstract class ManhwaShot : KeiSource() {
     }
 
     override fun getFilterList(data: JsonElement?): FilterList = FilterList(
+        RankingFilter(),
         SectionFilter(),
         StatusFilter(),
         TypeFilter(),
@@ -782,6 +811,7 @@ abstract class ManhwaShot : KeiSource() {
         private const val MAX_CACHED_SLUGS = 40
 
         private val NO_STORE: CacheControl = CacheControl.Builder().noStore().build()
+        private val RANKING_SECTIONS = setOf("adult", "bl", "shoujo", "manga")
 
         private val CHAPTER_REGEX = Regex("""capitulo-(\d+(?:\.\d+)?)""")
         private val WHITESPACE_REGEX = Regex("""\s+""")
