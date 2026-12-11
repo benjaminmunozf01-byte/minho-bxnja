@@ -6,7 +6,7 @@ open class UriPartFilter(displayName: String, private val vals: Array<Pair<Strin
     fun toUriPart() = vals[state].second
 }
 
-// Secciones de la web: /explorar/adult/, /explorar/bl/, /explorar/shoujo/, /explorar/manga/
+// Secciones de la web: /explorar/adult/, /explorar/bl/, /explorar/shoujo/, /explorar/manga/, /explorar/novela/
 class SectionFilter :
     UriPartFilter(
         "Sección",
@@ -16,6 +16,44 @@ class SectionFilter :
             "BL" to "bl",
             "Shoujo" to "shoujo",
             "Manga" to "manga",
+            "Novelas" to "novela",
+        ),
+    )
+
+class StatusFilter :
+    UriPartFilter(
+        "Estado",
+        arrayOf(
+            "Todos" to "",
+            "En emisión" to "on-going",
+            "Completado" to "end",
+            "En pausa" to "on-hold",
+            "Cancelado" to "canceled",
+            "Próximamente" to "upcoming",
+        ),
+    )
+
+class TypeFilter :
+    UriPartFilter(
+        "Tipo",
+        arrayOf(
+            "Todos" to "",
+            "Manhwa" to "manhwa",
+            "Manhua" to "manhua",
+            "Manga" to "manga",
+            "Novela" to "novela",
+        ),
+    )
+
+class SortFilter :
+    UriPartFilter(
+        "Ordenar por",
+        arrayOf(
+            "Actualizados" to "",
+            "A - Z" to "az",
+            "Z - A" to "za",
+            "Más capítulos" to "ch_desc",
+            "Menos capítulos" to "ch_asc",
         ),
     )
 
