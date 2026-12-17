@@ -47,13 +47,13 @@ class MangaDto(
     private val status: MangaStatusDto? = null,
     private val genres: List<FilterDto>? = null,
 ) {
-    fun toSManga() = SManga.create().apply {
+    fun toSManga(baseUrl: String) = SManga.create().apply {
         title = name.trim()
         url = id.toString()
-        thumbnail_url = cover
+        thumbnail_url = cover?.takeIf(String::isNotBlank)?.toAbsoluteUrl(baseUrl)
     }
 
-    fun toSMangaDetails() = toSManga().apply {
+    fun toSMangaDetails(baseUrl: String) = toSManga(baseUrl).apply {
         description = summary
         status = parseStatus()
         genre = genres?.joinToString { it.name.trim() }
@@ -88,10 +88,10 @@ class LatestMangaDto(
     private val cover: String? = null,
     val type: String? = null,
 ) {
-    fun toSManga() = SManga.create().apply {
+    fun toSManga(baseUrl: String) = SManga.create().apply {
         title = name.trim()
         url = id.toString()
-        thumbnail_url = cover
+        thumbnail_url = cover?.takeIf(String::isNotBlank)?.toAbsoluteUrl(baseUrl)
     }
 }
 
@@ -164,4 +164,11 @@ class BookmarksMetaDto(
     @SerialName("last_page") private val lastPage: Int,
 ) {
     fun hasNextPage() = currentPage < lastPage
+}
+
+private fun String.toAbsoluteUrl(baseUrl: String): String = when {
+    startsWith("http://") || startsWith("https://") -> this
+    startsWith("//") -> "https:$this"
+    startsWith("/") -> "${baseUrl.trimEnd('/')}$this"
+    else -> "${baseUrl.trimEnd('/')}/$this"
 }
