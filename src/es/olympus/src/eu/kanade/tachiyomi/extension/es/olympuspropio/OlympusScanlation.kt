@@ -140,7 +140,7 @@ abstract class OlympusScanlation :
             .filter { it.type == "comic" }
             .map {
                 slugMap[it.id] = it.slug
-                it.toSManga()
+                it.toSManga(baseUrl)
             }
         preferences.slugMap = slugMap
         return MangasPage(mangaList, hasNextPage = result.hasNextPage())
@@ -153,7 +153,7 @@ abstract class OlympusScanlation :
         val mangaList = result.data.filter { it.type == "comic" }
             .map {
                 slugMap[it.id] = it.slug
-                it.toSManga()
+                it.toSManga(baseUrl)
             }
         preferences.slugMap = slugMap
         return MangasPage(mangaList, result.hasNextPage())
@@ -164,7 +164,7 @@ abstract class OlympusScanlation :
         val filteredList = seriesList.filter { it.name.contains(query, ignoreCase = true) }
         val paginatedList = filteredList.drop((page - 1) * 20).take(20)
         val hasNextPage = page * 20 < filteredList.size
-        return MangasPage(paginatedList.map { it.toSManga() }, hasNextPage)
+        return MangasPage(paginatedList.map { it.toSManga(baseUrl) }, hasNextPage)
     }
 
     // -------------------------------------------------------------- detalle
@@ -180,7 +180,7 @@ abstract class OlympusScanlation :
         val slug = series.removePrefix("comic-").takeIf(String::isNotBlank) ?: return null
         val manga = client.get("$baseUrl/api/series/$slug?type=comic", Fetch.XHR).parseAs<MangaDetailDto>().data
         preferences.slugMap = preferences.slugMap + (manga.id to manga.slug)
-        return manga.toSMangaDetails()
+        return manga.toSMangaDetails(baseUrl)
     }
 
     override suspend fun fetchMangaUpdate(
@@ -195,7 +195,7 @@ abstract class OlympusScanlation :
                 val details = async {
                     if (fetchDetails) {
                         client.get("$baseUrl/api/series/$slug?type=comic", Fetch.XHR)
-                            .parseAs<MangaDetailDto>().data.toSMangaDetails()
+                            .parseAs<MangaDetailDto>().data.toSMangaDetails(baseUrl)
                     } else {
                         manga
                     }
